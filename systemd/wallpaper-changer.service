@@ -1,0 +1,15 @@
+[Unit]
+Description=GNOME Wallpaper Changer
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=HOME=%h
+ExecStart=%h/.local/bin/wallpaper-changer daemon
+ExecStop=/bin/bash -c '%h/.local/bin/wallpaper-changer random || true'
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

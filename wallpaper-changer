@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+readonly PROG="${0##*/}"
+readonly CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/${PROG}"
+readonly CONFIG="${CONFIG_HOME}/config"
+readonly STATE="${CONFIG_HOME}/state"
+readonly LOG="${CONFIG_HOME}/log"
+readonly SERVICE="${PROG}.service"
+
+readonly DEFAULT_DIR="$HOME/Pictures/wallpapers"
+readonly DEFAULT_INTERVAL=10
+readonly DEFAULT_MODE="random"
+
+die() {
+    echo "$PROG: $*" >&2
+    exit 1
+}
+
+expand_path() {
+    local path="$1"
+    case "$path" in
+        "~/"*) echo "${HOME}${path#\~}" ;;
+        "~")   echo "$HOME" ;;
+        *)     echo "$path" ;;
+    esac
+}
+
+uri_encode() {
+    local path="$1"
+    local uri="file://"
+    local i ch
+    for ((i = 0; i < ${#path}; i++)); do
+        ch="${path:$i:1}"
+        case "$ch" in
+            '%') uri+='%25' ;;
+            ' ') uri+='%20' ;;
+            '#') uri+='%23' ;;
+            '?') uri+='%3F' ;;
+            *)   uri+="$ch" ;;
+        esac
+    done
+    echo "$uri"
+}
+
+uri_decode() {
+    local uri="${1#file://}"
+    printf '%b' "${uri//%/\\x}"
+}
+
+list_images() {
+    [[ -d "$WALLPAPER_DIR" ]] || return 0
+    find "$WALLPAPER_DIR" -type f \
+        \( -iname "*.jpg"  -o -iname "*.jpeg" \
+        -o -iname "*.png"  -o -iname "*.bmp"  \
+        -o -iname "*.webp" \) \
+        -print0 2>/dev/null | sort -z
+}
+
+config_read() {
+    mkdir -p "$CONFIG_HOME"
+    if [[ ! -f "$CONFIG" ]]; then
+        {
+            echo "WALLPAPER_DIR=${DEFAULT_DIR}"
+            echo "INTERVAL=${DEFAULT_INTERVAL}"
+            echo "MODE=${DEFAULT_MODE}"
+        } > "$CONFIG"
+    fi
+    source "$CONFIG"
+    WALLPAPER_DIR="$(expand_path "${WALLPAPER_DIR:-$DEFAULT_DIR}")"
+    INTERVAL="${INTERVAL:-$DEFAULT_INTERVAL}"
+    MODE="${MODE:-$DEFAULT_MODE}"
+}
+
+config_write() {
+    local tmp="${CONFIG}.tmp"
+    printf 'WALLPAPER_DIR=%q\n' "$WALLPAPER_DIR"  > "$tmp"
+    printf 'INTERVAL=%q\n'     "$INTERVAL"        >> "$tmp"
+    printf 'MODE=%q\n'         "$MODE"             >> "$tmp"
+    mv "$tmp" "$CONFIG"
+}
+
+state_read() {
+    if [[ -f "$STATE" ]]; then
+        source "$STATE"
+    fi
+}
+
+state_write() {
+    local file="$1"
+    local tmp="${STATE}.tmp"
+    printf 'CURRENT_FILE=%q\n' "$file" > "$tmp"
+    mv "$tmp" "$STATE"
+}
+
+wallpaper_get() {
+    local uri
+    uri="$(gsettings get org.gnome.desktop.background picture-uri)"
+    uri="${uri#\'}"
+    uri="${uri%\'}"
+    uri_decode "$uri"
+}
+
+wallpaper_set() {
+    local file="$1"
+    local uri
+    uri="$(uri_encode "$file")"
+    gsettings set org.gnome.desktop.background picture-uri "$uri"
+    gsettings set org.gnome.desktop.background picture-uri-dark "$uri" 2>/dev/null || true
+    state_write "$file"
+    echo "[$(date '+%H:%M:%S')] $(basename "$file")"
+}
+
+wallpaper_set_safe() {
+    local file="$1"
+    local uri
+    uri="$(uri_encode "$file")"
+    gsettings set org.gnome.desktop.background picture-uri "$uri" || return 1
+    gsettings set org.gnome.desktop.background picture-uri-dark "$uri" 2>/dev/null || true
+    state_write "$file"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $(basename "$file")" >> "$LOG"
+}
+
+pick_next() {
+    local wallpapers
+    mapfile -d '' wallpapers < <(list_images)
+    local n="${#wallpapers[@]}"
+
+    if [[ $n -eq 0 ]]; then
+        return 1
+    fi
+
+    if [[ "${MODE}" == "random" ]]; then
+        echo "${wallpapers[$((RANDOM % n))]}"
+        return 0
+    fi
+
+    state_read
+    local current="${CURRENT_FILE:-}"
+    local idx=0
+
+    for i in "${!wallpapers[@]}"; do
+        if [[ "${wallpapers[$i]}" == "$current" ]]; then
+            idx=$(( (i + 1) % n ))
+            break
+        fi
+    done
+
+    echo "${wallpapers[$idx]}"
+}
+
+cmd_next() {
+    config_read
+    local chosen
+    chosen="$(pick_next)" || die "no wallpapers found in: $WALLPAPER_DIR"
+    wallpaper_set "$chosen"
+}
+
+cmd_random() {
+    config_read
+    local wallpapers
+    mapfile -d '' wallpapers < <(list_images)
+    [[ ${#wallpapers[@]} -gt 0 ]] || die "no wallpapers found in: $WALLPAPER_DIR"
+    wallpaper_set "${wallpapers[$((RANDOM % ${#wallpapers[@]}))]}"
+}
+
+cmd_list() {
+    config_read
+    state_read
+    local current="${CURRENT_FILE:-}"
+    local file
+    while IFS= read -r -d '' file; do
+        if [[ "$file" == "$current" ]]; then
+            printf " * %s\n" "$(basename "$file")"
+        else
+            printf "   %s\n" "$(basename "$file")"
+        fi
+    done < <(list_images)
+}
+
+cmd_status() {
+    config_read
+    local count
+    count="$(list_images | tr '\0' '\n' | grep -c . 2>/dev/null || echo 0)"
+
+    echo "directory : $WALLPAPER_DIR"
+    echo "images    : $count"
+    echo "interval  : ${INTERVAL}m"
+    echo "mode      : ${MODE}"
+    echo ""
+
+    if systemctl --user is-active --quiet "$SERVICE" 2>/dev/null; then
+        echo "daemon    : running"
+    else
+        echo "daemon    : stopped"
+    fi
+}
+
+cmd_start() {
+    config_read
+    if [[ -n "${1:-}" ]]; then
+        [[ "$1" =~ ^[1-9][0-9]*$ ]] || die "interval must be a positive integer"
+        INTERVAL="$1"
+        config_write
+    fi
+    systemctl --user daemon-reload
+    systemctl --user enable "$SERVICE"
+    if systemctl --user is-active --quiet "$SERVICE" 2>/dev/null; then
+        systemctl --user restart "$SERVICE"
+    else
+        systemctl --user start "$SERVICE"
+    fi
+    echo "daemon started (interval=${INTERVAL}m, mode=${MODE})"
+}
+
+cmd_stop() {
+    systemctl --user stop "$SERVICE" 2>/dev/null || true
+    systemctl --user disable "$SERVICE" 2>/dev/null || true
+    echo "daemon stopped and disabled"
+}
+
+cmd_restart() {
+    if ! systemctl --user is-active --quiet "$SERVICE" 2>/dev/null; then
+        die "daemon is not running -- use 'start' instead"
+    fi
+    systemctl --user restart "$SERVICE"
+    echo "daemon restarted"
+}
+
+cmd_set_dir() {
+    local dir="$1"
+    dir="$(expand_path "$dir")"
+    mkdir -p "$dir"
+    dir="$(readlink -f "$dir")"
+    config_read
+    WALLPAPER_DIR="$dir"
+    config_write
+    echo "directory set to: $dir"
+}
+
+cmd_set_mode() {
+    local mode="$1"
+    case "$mode" in
+        random|sequential) ;;
+        *) die "mode must be 'random' or 'sequential'" ;;
+    esac
+    config_read
+    MODE="$mode"
+    config_write
+    echo "mode set to: $mode"
+}
+
+cmd_set_interval() {
+    local interval="$1"
+    [[ "$interval" =~ ^[1-9][0-9]*$ ]] || die "interval must be a positive integer"
+    config_read
+    INTERVAL="$interval"
+    config_write
+    echo "interval set to: ${interval}m"
+}
+
+cmd_daemon() {
+    config_read
+    trap 'exit 0' SIGTERM SIGINT
+
+    local start_msg
+    start_msg="[$(date)] daemon started (dir=${WALLPAPER_DIR}, interval=${INTERVAL}m, mode=${MODE})"
+    echo "$start_msg" >> "$LOG"
+
+    while true; do
+        config_read
+
+        local chosen
+        if chosen="$(pick_next 2>/dev/null)"; then
+            wallpaper_set_safe "$chosen"
+        fi
+
+        sleep "${INTERVAL}m" &
+        wait $!
+    done
+}
+
+print_usage() {
+    cat <<EOF
+Usage: $PROG <command> [args...]
+
+Commands:
+  next             Change to next wallpaper (respects current mode)
+  random           Set a random wallpaper
+  list             List wallpapers in configured directory
+  status           Show configuration and daemon status
+  start [minutes]  Start and enable the auto-change daemon
+  stop             Stop daemon and disable auto-start
+  restart          Restart the running daemon
+  set-dir <dir>    Set the wallpaper directory
+  set-mode <mode>  Set mode: random | sequential
+  set-interval <n> Set change interval in minutes
+
+Files:
+  ~/.config/wallpaper-changer/config  user configuration
+  ~/.config/wallpaper-changer/state   daemon state
+  ~/.config/wallpaper-changer/log     change log
+
+Examples:
+  $PROG set-dir ~/Pictures/wallpapers
+  $PROG set-mode sequential
+  $PROG start 15
+  $PROG next
+  $PROG stop
+EOF
+}
+
+case "${1:-}" in
+    next|change)
+        cmd_next ;;
+    random)
+        cmd_random ;;
+    list|ls)
+        cmd_list ;;
+    status|info)
+        cmd_status ;;
+    start)
+        cmd_start "${2:-}" ;;
+    stop)
+        cmd_stop ;;
+    restart)
+        cmd_restart ;;
+    set-dir)
+        [[ -n "${2:-}" ]] || die "set-dir requires a directory argument"
+        cmd_set_dir "$2" ;;
+    set-mode)
+        [[ -n "${2:-}" ]] || die "set-mode requires 'random' or 'sequential'"
+        cmd_set_mode "$2" ;;
+    set-interval)
+        [[ -n "${2:-}" ]] || die "set-interval requires a number of minutes"
+        cmd_set_interval "$2" ;;
+    daemon)
+        cmd_daemon ;;
+    -h|--help|help)
+        print_usage ;;
+    *)
+        print_usage >&2
+        exit 1 ;;
+esac
